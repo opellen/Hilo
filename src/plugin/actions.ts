@@ -1,12 +1,12 @@
-import type { Editor } from 'obsidian';
-import { wrapHighlight } from '../parser/tokens';
+import type { Editor, EditorPosition } from 'obsidian';
+import { TOKEN_PREFIX_RE, wrapHighlight } from '../parser/tokens';
 
 // Slug is capturing-optional; content is always group 2. Matches both
 // our token form =={slug}content== and Obsidian-native ==content==.
 const ANY_HIGHLIGHT_RE = /==(?:\{([a-z0-9][a-z0-9-]*)\})?([^=\n]+(?:=[^=\n]+)*?)==/g;
 // Highlightr-style HTML mark — supports migration of legacy notes.
 const MARK_RE = /<mark\b[^>]*>([^<]*?)<\/mark>/gi;
-// Unified strip pattern for wrapWithColor — content lives in group 1 (== form) or group 2 (mark form).
+// Unified pattern for selection edits — content lives in group 1 (== form) or group 2 (mark form).
 const STRIP_RE = /==(?:\{[a-z0-9][a-z0-9-]*\})?([^=\n]+(?:=[^=\n]+)*?)==|<mark\b[^>]*>([^<]*?)<\/mark>/gi;
 
 export interface ActiveHighlight {
@@ -39,84 +39,119 @@ export function findHighlightAt(editor: Editor, line: number, ch: number): Activ
 	return null;
 }
 
-export function wrapWithColor(editor: Editor, color: string): void {
-	const ranges = editor.listSelections();
-	if (ranges.length !== 1) return;
-	const sel = ranges[0];
-	if (sel.anchor.line !== sel.head.line) {
-		// Multi-line selection: fall back to plain wrap with strip.
-		const selection = editor.getSelection();
-		if (!selection) return;
-		STRIP_RE.lastIndex = 0;
-		const stripped = selection.replace(STRIP_RE, (_match: string, eq: string | undefined, mk: string | undefined): string => eq ?? mk ?? '');
-		editor.replaceSelection(wrapHighlight(color, stripped));
-		return;
-	}
-	const line = sel.anchor.line;
-	const startCh = Math.min(sel.anchor.ch, sel.head.ch);
-	const endCh = Math.max(sel.anchor.ch, sel.head.ch);
-	if (startCh === endCh) return;
+// Hilo and Live Preview recognize individual lines. Keep blank lines,
+// indentation and trailing spaces (Markdown hard breaks) outside the markers.
+function colorLine(text: string, color: string): string {
+	const content = text.trim();
+	if (!content) return text;
+	const start = text.indexOf(content);
+	return text.slice(0, start) + wrapHighlight(color, content) + text.slice(start + content.length);
+}
 
-	const lineText = editor.getLine(line);
+// Inspect the full line because Live Preview can hide delimiters outside
+// the selection. Only extend the edit to rebuild a partially selected wrapper.
+function editLine(line: string, from: number, to: number, color?: string) {
+	let start = from;
+	let end = to;
+	let prefix = '';
+	let suffix = '';
+	let selected = '';
+	let pos = from;
+	for (const match of line.matchAll(STRIP_RE)) {
+		const left = match.index!;
+		const right = left + match[0].length;
+		if (left >= to) break;
+		if (right <= from) continue;
 
-	// 1) Split: if the selection sits fully inside the content of one =={slug}…== or ==…==,
-	//    split it into [prefix-highlight] [new-highlight] [suffix-highlight].
-	ANY_HIGHLIGHT_RE.lastIndex = 0;
-	let m: RegExpExecArray | null;
-	while ((m = ANY_HIGHLIGHT_RE.exec(lineText)) !== null) {
-		const matchStart = m.index;
-		const matchEnd = matchStart + m[0].length;
-		const slug = m[1] ?? null;
-		const contentStart = slug !== null ? matchStart + 2 + slug.length + 2 : matchStart + 2;
-		const contentEnd = matchEnd - 2;
-		if (contentStart <= startCh && endCh <= contentEnd) {
-			// Trim inner-facing whitespace so the resulting markers don't end up like ` ==`
-			// or `== ` (Obsidian sometimes refuses to render highlights with adjacent spaces).
-			const prefix = lineText.slice(contentStart, startCh).replace(/\s+$/, '');
-			const selected = lineText.slice(startCh, endCh);
-			const suffix = lineText.slice(endCh, contentEnd).replace(/^\s+/, '');
-			const rewrap = (c: string | null, content: string) =>
-				c !== null ? `=={${c}}${content}==` : `==${content}==`;
-			const parts: string[] = [];
-			if (prefix) parts.push(rewrap(slug, prefix));
-			parts.push(wrapHighlight(color, selected));
-			if (suffix) parts.push(rewrap(slug, suffix));
-			editor.replaceRange(
-				parts.join(' '),
-				{ line, ch: matchStart },
-				{ line, ch: matchEnd },
-			);
-			return;
+		const content = match[1] ?? match[2];
+		const contentEnd = right - (match[1] === undefined ? '</mark>'.length : 2);
+		const contentStart = contentEnd - content.length;
+		const open = line.slice(left, contentStart);
+		const close = line.slice(contentEnd, right);
+		selected += line.slice(pos, left);
+		selected += line.slice(Math.max(from, contentStart), Math.min(to, contentEnd));
+		pos = right;
+
+		// Move spaces at a split outside the markers without changing their count.
+		if (left < from) {
+			start = left;
+			const before = line.slice(contentStart, Math.min(from, contentEnd));
+			const kept = before.trimEnd();
+			prefix = (kept ? open + kept + close : '') + before.slice(kept.length);
+		}
+		if (right > to) {
+			end = right;
+			const after = line.slice(Math.max(to, contentStart), contentEnd);
+			const kept = after.trimStart();
+			suffix = after.slice(0, after.length - kept.length) + (kept ? open + kept + close : '');
 		}
 	}
+	selected += line.slice(pos, to);
+	if (!selected) return { start: from, end: to, text: line.slice(from, to) };
+	const text = prefix + (color ? colorLine(selected, color) : selected) + suffix;
+	return { start, end, text };
+}
 
-	// 2) Absorb: expand the wrap range to fully include any highlight that overlaps the selection,
-	//    then strip inner wrappers so the outer wrap is clean.
-	let finalStart = startCh;
-	let finalEnd = endCh;
-	const absorb = (re: RegExp) => {
-		re.lastIndex = 0;
-		let mm: RegExpExecArray | null;
-		while ((mm = re.exec(lineText)) !== null) {
-			const s = mm.index;
-			const e = s + mm[0].length;
-			if (s < endCh && e > startCh) {
-				if (s < finalStart) finalStart = s;
-				if (e > finalEnd) finalEnd = e;
-			}
-		}
+interface SelectionEdit {
+	from: EditorPosition;
+	to: EditorPosition;
+	text: string;
+}
+
+// Earlier versions wrapped a multi-line selection once. Recover only a
+// complete pair with no intervening ==, including when its markers are hidden.
+function legacyEdit(lines: string[], from: EditorPosition, to: EditorPosition, color?: string): SelectionEdit | null {
+	const first = lines[0];
+	const last = lines[lines.length - 1];
+	const open = first.lastIndexOf('==');
+	const close = last.indexOf('==');
+	if (open < 0 || close < 0 || close !== last.lastIndexOf('==')) return null;
+	const token = TOKEN_PREFIX_RE.exec(first.slice(open + 2));
+	if (!token || from.ch < open || from.ch > open + 2 + token[0].length) return null;
+	if (to.ch < close || to.ch > close + 2 || lines.slice(1, -1).some(line => line.includes('=='))) return null;
+
+	lines[0] = first.slice(open + 2 + token[0].length);
+	lines[lines.length - 1] = last.slice(0, close);
+	return {
+		from: { line: from.line, ch: open },
+		to: { line: to.line, ch: close + 2 },
+		text: (color ? lines.map(line => colorLine(line, color)) : lines).join('\n'),
 	};
-	absorb(ANY_HIGHLIGHT_RE);
-	absorb(MARK_RE);
+}
 
-	const expanded = lineText.slice(finalStart, finalEnd);
-	STRIP_RE.lastIndex = 0;
-	const stripped = expanded.replace(STRIP_RE, (_match: string, eq: string | undefined, mk: string | undefined): string => eq ?? mk ?? '');
-	editor.replaceRange(
-		wrapHighlight(color, stripped),
-		{ line, ch: finalStart },
-		{ line, ch: finalEnd },
-	);
+/** One range replacement for the entire selection, in either direction. */
+function selectionEdit(editor: Editor, color?: string): SelectionEdit | null {
+	const ranges = editor.listSelections();
+	if (ranges.length !== 1 || !editor.somethingSelected()) return null;
+	const { anchor, head } = ranges[0];
+	const forward = anchor.line < head.line || (anchor.line === head.line && anchor.ch < head.ch);
+	const [from, to] = forward ? [anchor, head] : [head, anchor];
+	const lines: string[] = [];
+	for (let i = from.line; i <= to.line; i++) lines.push(editor.getLine(i));
+	if (lines.length > 1) {
+		const legacy = legacyEdit(lines, from, to, color);
+		if (legacy) return legacy;
+	}
+
+	let changed = false;
+	const edits = lines.map((line, i) => {
+		const start = i === 0 ? from.ch : 0;
+		const end = i === lines.length - 1 ? to.ch : line.length;
+		const edit = editLine(line, start, end, color);
+		if (edit.text !== line.slice(edit.start, edit.end)) changed = true;
+		return edit;
+	});
+	if (!changed) return null;
+	return {
+		from: { line: from.line, ch: edits[0].start },
+		to: { line: to.line, ch: edits[edits.length - 1].end },
+		text: edits.map(edit => edit.text).join('\n'),
+	};
+}
+
+export function wrapWithColor(editor: Editor, color: string): void {
+	const edit = selectionEdit(editor, color);
+	if (edit) editor.replaceRange(edit.text, edit.from, edit.to);
 }
 
 export function changeColor(editor: Editor, h: ActiveHighlight, newColor: string): void {
@@ -186,59 +221,26 @@ export function resolveColorCommandAction(editor: Editor): ColorCommandAction {
 	return { kind: 'none' };
 }
 
-/** True when the current selection contains at least one highlight wrapper. */
-export function selectionContainsHighlight(editor: Editor): boolean {
-	const sel = editor.getSelection();
-	if (!sel) return false;
-	STRIP_RE.lastIndex = 0;
-	return STRIP_RE.test(sel);
+/** Shared by the command palette and user-assigned hotkeys. */
+export function handleUnhighlightCommand(checking: boolean, editor: Editor): boolean {
+	if (editor.somethingSelected()) {
+		const edit = selectionEdit(editor);
+		if (!edit) return false;
+		if (!checking) editor.replaceRange(edit.text, edit.from, edit.to);
+		return true;
+	}
+	const cursor = editor.getCursor('head');
+	const active = findHighlightAt(editor, cursor.line, cursor.ch);
+	if (!active) return false;
+	if (!checking) unhighlight(editor, active);
+	return true;
 }
 
-/** Strip every highlight (=={slug}…==, ==…==, <mark>…</mark>) inside the current selection.
- *  On a single-line selection the range is first expanded to absorb any highlight it overlaps,
- *  so a partial selection still unhighlights the whole highlight. */
+export function selectionContainsHighlight(editor: Editor): boolean {
+	return selectionEdit(editor) !== null;
+}
+
 export function unhighlightSelection(editor: Editor): void {
-	const ranges = editor.listSelections();
-	if (ranges.length !== 1) return;
-	const sel = ranges[0];
-
-	if (sel.anchor.line !== sel.head.line) {
-		// Multi-line: strip whatever the selected string captures; partial highlights at the edges stay.
-		const selection = editor.getSelection();
-		if (!selection) return;
-		STRIP_RE.lastIndex = 0;
-		const stripped = selection.replace(STRIP_RE, (_match: string, eq: string | undefined, mk: string | undefined): string => eq ?? mk ?? '');
-		if (stripped !== selection) editor.replaceSelection(stripped);
-		return;
-	}
-
-	const line = sel.anchor.line;
-	const startCh = Math.min(sel.anchor.ch, sel.head.ch);
-	const endCh = Math.max(sel.anchor.ch, sel.head.ch);
-	if (startCh === endCh) return;
-
-	const lineText = editor.getLine(line);
-	let finalStart = startCh;
-	let finalEnd = endCh;
-	const absorb = (re: RegExp) => {
-		re.lastIndex = 0;
-		let m: RegExpExecArray | null;
-		while ((m = re.exec(lineText)) !== null) {
-			const s = m.index;
-			const e = s + m[0].length;
-			if (s < endCh && e > startCh) {
-				if (s < finalStart) finalStart = s;
-				if (e > finalEnd) finalEnd = e;
-			}
-		}
-	};
-	absorb(ANY_HIGHLIGHT_RE);
-	absorb(MARK_RE);
-
-	const expanded = lineText.slice(finalStart, finalEnd);
-	STRIP_RE.lastIndex = 0;
-	const stripped = expanded.replace(STRIP_RE, (_match: string, eq: string | undefined, mk: string | undefined): string => eq ?? mk ?? '');
-	if (stripped !== expanded) {
-		editor.replaceRange(stripped, { line, ch: finalStart }, { line, ch: finalEnd });
-	}
+	const edit = selectionEdit(editor);
+	if (edit) editor.replaceRange(edit.text, edit.from, edit.to);
 }

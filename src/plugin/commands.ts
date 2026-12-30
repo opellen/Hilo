@@ -1,7 +1,7 @@
 import { App, Editor, Menu, Notice } from 'obsidian';
 import type NativeHighlightPlugin from './main';
 import { getActiveColors } from '../settings/data';
-import { changeColor, findHighlightAt, resolveColorCommandAction, unhighlight } from './actions';
+import { changeColor, handleUnhighlightCommand, resolveColorCommandAction } from './actions';
 import { requestWrapWithColor } from './wrapFlow';
 import { capitalize, populateMenu } from './contextMenu';
 import { t } from '../i18n';
@@ -70,12 +70,6 @@ export function registerUnhighlightCommand(plugin: NativeHighlightPlugin): void 
 		id: 'unhighlight',
 		name: t('commands.unhighlight'),
 		icon: 'eraser',
-		editorCheckCallback: (checking, editor) => {
-			const cursor = editor.getCursor('head');
-			const active = findHighlightAt(editor, cursor.line, cursor.ch);
-			if (!active) return false;
-			if (checking) return true;
-			unhighlight(editor, active);
-		},
+		editorCheckCallback: handleUnhighlightCommand,
 	});
 }

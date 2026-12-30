@@ -113,15 +113,17 @@ Both Lowlight and Underlined use `box-shadow` for the color band instead of `tex
 2. Right-click → **Highlight** → pick a color
 3. Or use a per-color hotkey
 
-The selection becomes `=={color}text==` and the color renders immediately.
+The selection becomes `=={color}text==` and the color renders immediately. If you select several paragraphs, Hilo wraps each non-empty line separately and leaves blank lines intact.
 
 ### Change color
-1. Place the cursor inside an existing highlight
-2. Right-click → **Change color** → pick a new color
+- To recolor one highlight, place the cursor inside it and press the new color's hotkey or right-click → **Change color**.
+- To recolor part of a highlight or text across several paragraphs, select the text and use the color hotkey or right-click → **Highlight**.
 
 ### Remove highlight
-1. Place the cursor inside the highlight
-2. Right-click → **Unhighlight** (or use the hotkey)
+Right-click → **Unhighlight** or use the hotkey assigned to `Hilo: Unhighlight`.
+
+- With a selection, Hilo removes highlighting only from the selected text. The surrounding text keeps its colors.
+- With just the cursor, Hilo removes the entire highlight under it. Other highlights on the same line and in other paragraphs stay intact.
 
 ### Add a color
 1. **Settings → Hilo**

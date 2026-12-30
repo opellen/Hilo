@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { Editor, EditorSelection } from 'obsidian';
 import {
 	findHighlightAt,
+	handleUnhighlightCommand,
 	wrapWithColor,
 	changeColor,
 	unhighlight,
@@ -37,50 +38,14 @@ function createMockEditor(
 				(s) => s.anchor.line !== s.head.line || s.anchor.ch !== s.head.ch,
 			);
 		},
-		getSelection() {
-			if (state.selections.length === 0) return '';
-			const s = state.selections[0];
-			const startLine = Math.min(s.anchor.line, s.head.line);
-			const endLine = Math.max(s.anchor.line, s.head.line);
-			let startCh: number;
-			let endCh: number;
-			if (s.anchor.line === s.head.line) {
-				startCh = Math.min(s.anchor.ch, s.head.ch);
-				endCh = Math.max(s.anchor.ch, s.head.ch);
-			} else {
-				const forward =
-					s.anchor.line < s.head.line ||
-					(s.anchor.line === s.head.line && s.anchor.ch < s.head.ch);
-				startCh = forward ? s.anchor.ch : s.head.ch;
-				endCh = forward ? s.head.ch : s.anchor.ch;
-			}
-			if (startLine === endLine) {
-				return state.lines[startLine].slice(startCh, endCh);
-			}
-			const parts: string[] = [state.lines[startLine].slice(startCh)];
-			for (let i = startLine + 1; i < endLine; i++) parts.push(state.lines[i]);
-			parts.push(state.lines[endLine].slice(0, endCh));
-			return parts.join('\n');
-		},
-		replaceSelection(text: string) {
-			if (state.selections.length === 0) return;
-			const s = state.selections[0];
-			if (s.anchor.line === s.head.line) {
-				const startCh = Math.min(s.anchor.ch, s.head.ch);
-				const endCh = Math.max(s.anchor.ch, s.head.ch);
-				const line = state.lines[s.anchor.line];
-				state.lines[s.anchor.line] = line.slice(0, startCh) + text + line.slice(endCh);
-			}
-		},
 		replaceRange(
 			text: string,
 			from: { line: number; ch: number },
 			to: { line: number; ch: number },
 		) {
-			if (from.line === to.line) {
-				const line = state.lines[from.line];
-				state.lines[from.line] = line.slice(0, from.ch) + text + line.slice(to.ch);
-			}
+			const prefix = state.lines[from.line].slice(0, from.ch);
+			const suffix = state.lines[to.line].slice(to.ch);
+			state.lines.splice(from.line, to.line - from.line + 1, ...(prefix + text + suffix).split('\n'));
 		},
 		text() {
 			return state.lines.join('\n');
@@ -212,25 +177,157 @@ describe('wrapWithColor — absorb', () => {
 });
 
 // ------------------------------------------------------------------
-// wrapWithColor — multi-line fallback
+// Multi-line selections
 // ------------------------------------------------------------------
-describe('wrapWithColor — multi-line fallback', () => {
-	it('calls replaceSelection exactly once with stripped + wrapped text', () => {
-		const ed = createMockEditor('=={1st}foo==\nbar', {
-			anchor: { line: 0, ch: 0 },
-			head: { line: 1, ch: 3 },
+describe('multi-line highlights', () => {
+	const across = (start: number, line: number, ch: number) => ({
+		anchor: { line: 0, ch: start }, head: { line, ch },
+	});
+
+	it('wraps each selected line in one edit, preserving whitespace and Markdown', () => {
+		const ed = createMockEditor('before one  \n\n \t\n  **two**\nthree after', across(7, 4, 5));
+		const replace = vi.spyOn(ed, 'replaceRange');
+		wrapWithColor(ed, 'red');
+		expect(replace).toHaveBeenCalledTimes(1);
+		expect(ed.text()).toBe('before =={red}one==  \n\n \t\n  =={red}**two**==\n=={red}three== after');
+	});
+
+	it('round trips seven paragraphs when the outer markers are outside the selection', () => {
+		const lines = ['one', 'two', 'three', 'four', 'five', 'six', 'seven'];
+		const text = lines.join('\n\n');
+		const ed = createMockEditor(text, across(0, 12, 5));
+		wrapWithColor(ed, 'yellow');
+		expect(ed.text()).toBe(lines.map(s => `=={yellow}${s}==`).join('\n\n'));
+		const visible = createMockEditor(ed.text(), across(10, 12, 15));
+		expect(selectionContainsHighlight(visible)).toBe(true);
+		unhighlightSelection(visible);
+		expect(visible.text()).toBe(text);
+	});
+
+	it('recolors a backward selection without nesting existing highlights', () => {
+		const ed = createMockEditor('=={red}one==\n==two== and <mark>more</mark>\n==three==', {
+			anchor: { line: 2, ch: 7 }, head: { line: 0, ch: 7 },
 		});
-		const calls: string[] = [];
-		const orig = ed.replaceSelection.bind(ed);
-		ed.replaceSelection = (text: string) => {
-			calls.push(text);
-			orig(text);
-		};
-		wrapWithColor(ed, '2nd');
-		expect(calls).toHaveLength(1);
-		expect(calls[0].startsWith('=={2nd}')).toBe(true);
-		expect(calls[0].endsWith('==')).toBe(true);
-		expect(calls[0]).not.toContain('=={1st}'); // inner highlight stripped
+		wrapWithColor(ed, 'blue');
+		expect(ed.text()).toBe('=={blue}one==\n=={blue}two and more==\n=={blue}three==');
+	});
+
+	it('keeps unselected parts of the boundary highlights and their original styles', () => {
+		const text = '=={red}keep one==\n\n<mark class="old">two keep</mark>';
+		const range = across(text.indexOf('one'), 2, '<mark class="old">two'.length);
+		const ed = createMockEditor(text, range);
+		expect(selectionContainsHighlight(ed)).toBe(true);
+		unhighlightSelection(ed);
+		expect(ed.text()).toBe('=={red}keep== one\n\ntwo <mark class="old">keep</mark>');
+		const recolored = createMockEditor(text, range);
+		wrapWithColor(recolored, 'green');
+		expect(recolored.text()).toBe('=={red}keep== =={green}one==\n\n=={green}two== <mark class="old">keep</mark>');
+	});
+
+	it('leaves adjacent highlights alone when the selection ends at column zero', () => {
+		const ed = createMockEditor('==a==\nplain\n==b==', across(5, 2, 0));
+		expect(selectionContainsHighlight(ed)).toBe(false);
+		const replace = vi.spyOn(ed, 'replaceRange');
+		unhighlightSelection(ed);
+		expect(replace).not.toHaveBeenCalled();
+		wrapWithColor(ed, 'red');
+		expect(ed.text()).toBe('==a==\n=={red}plain==\n==b==');
+	});
+
+	it('can remove or recolor a complete multi-line wrapper from earlier versions', () => {
+		const text = '=={red}one\n\ntwo==';
+		const ed = createMockEditor(text, across(0, 2, 5));
+		expect(selectionContainsHighlight(ed)).toBe(true);
+		unhighlightSelection(ed);
+		expect(ed.text()).toBe('one\n\ntwo');
+		const recolored = createMockEditor(text, across(0, 2, 5));
+		wrapWithColor(recolored, 'blue');
+		expect(recolored.text()).toBe('=={blue}one==\n\n=={blue}two==');
+	});
+});
+
+// ------------------------------------------------------------------
+// Hilo: Unhighlight — palette and hotkey share the same command
+// ------------------------------------------------------------------
+describe('Unhighlight command', () => {
+	it.each(['forward', 'backward'])('keeps both ends of a %s multi-paragraph selection', direction => {
+		const first = '=={yellow}It rained this morning.==';
+		const last = '=={yellow}By evening the sun came out.==';
+		const start = { line: 0, ch: first.indexOf('this') };
+		const end = { line: 4, ch: last.indexOf(' the') };
+		const ed = createMockEditor([first, '', '=={yellow}The wind died down.==', '', last].join('\n'),
+			direction === 'forward' ? { anchor: start, head: end } : { anchor: end, head: start });
+		expect(handleUnhighlightCommand(true, ed)).toBe(true);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe('=={yellow}It rained== this morning.\n\nThe wind died down.\n\nBy evening =={yellow}the sun came out.==');
+	});
+
+	it('keeps punctuation and spacing around the selected words', () => {
+		const text = '=={yellow}It  rained hard, then stopped.==';
+		const ed = createMockEditor(text, selOn(0, text.indexOf(','), text.indexOf('rained')));
+		expect(handleUnhighlightCommand(true, ed)).toBe(true);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe('=={yellow}It==  rained hard=={yellow}, then stopped.==');
+	});
+
+	it('preserves both colors outside a selection spanning two highlights on one line', () => {
+		const text = '=={red}keep one== and =={blue}two keep==';
+		const range = selOn(0, text.indexOf('one'), text.lastIndexOf(' keep'));
+		const ed = createMockEditor(text, range);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe('=={red}keep== one and two =={blue}keep==');
+		const recolored = createMockEditor(text, range);
+		wrapWithColor(recolored, 'green');
+		expect(recolored.text()).toBe('=={red}keep== =={green}one and two== =={blue}keep==');
+	});
+
+	it('checks without editing, then removes all selected highlights even with a plain head', () => {
+		const text = '=={red}one==\n\n==two== rest';
+		const ed = createMockEditor(text, { anchor: { line: 0, ch: 7 }, head: { line: 2, ch: 12 } });
+		expect(handleUnhighlightCommand(true, ed)).toBe(true);
+		expect(ed.text()).toBe(text);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe('one\n\ntwo rest');
+	});
+
+	it('handles a legacy multi-line highlight selected backwards without its markers', () => {
+		const ed = createMockEditor('a =={red}one\n\ntwo== b', {
+			anchor: { line: 2, ch: 3 }, head: { line: 0, ch: 9 },
+		});
+		expect(handleUnhighlightCommand(true, ed)).toBe(true);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe('a one\n\ntwo b');
+	});
+
+	it('still acts on a single highlight under the cursor and ignores plain selections', () => {
+		const ed = createMockEditor('==one== two', selOn(0, 3, 3));
+		expect(handleUnhighlightCommand(true, ed)).toBe(true);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe('one two');
+		expect(handleUnhighlightCommand(true, createMockEditor('one ==two==', selOn(0, 0, 4)))).toBe(false);
+	});
+});
+
+// ------------------------------------------------------------------
+// No selection: a color hotkey or Unhighlight acts on just one fragment.
+// ------------------------------------------------------------------
+describe('cursor commands', () => {
+	const text = '=={yellow}first==\n\n=={yellow}two words== and =={yellow}another==\n\n=={yellow}last==';
+	const cursor = selOn(2, 15, 15);
+
+	it('removes only the highlight under the cursor', () => {
+		const ed = createMockEditor(text, cursor);
+		expect(handleUnhighlightCommand(true, ed)).toBe(true);
+		handleUnhighlightCommand(false, ed);
+		expect(ed.text()).toBe(text.replace('=={yellow}two words==', 'two words'));
+	});
+
+	it('changes the color of only the highlight under the cursor', () => {
+		const ed = createMockEditor(text, cursor);
+		const action = resolveColorCommandAction(ed);
+		expect(action.kind).toBe('change');
+		if (action.kind === 'change') changeColor(ed, action.highlight, 'red');
+		expect(ed.text()).toBe(text.replace('=={yellow}two words==', '=={red}two words=='));
 	});
 });
 
@@ -315,12 +412,12 @@ describe('selectionContainsHighlight', () => {
 // unhighlightSelection
 // ------------------------------------------------------------------
 describe('unhighlightSelection', () => {
-	it('strips a single highlight even when only partially selected (single-line absorb)', () => {
+	it('removes just the selected letters without adding spaces', () => {
 		const text = '=={1st}hello== rest';
 		// Select only "ell" inside the highlight.
 		const ed = createMockEditor(text, selOn(0, 8, 11));
 		unhighlightSelection(ed);
-		expect(ed.text()).toBe('hello rest');
+		expect(ed.text()).toBe('=={1st}h==ell=={1st}o== rest');
 	});
 	it('strips multiple highlights when the selection spans them all', () => {
 		const text = 'a =={1st}b== c =={2nd}d== e';
